@@ -216,6 +216,7 @@ dialog,#pal,#addDlg{background:#110f0f}
  <div class="wrap" id="list"></div>
  <button class="btn" id="openAdd">＋ Agregar acceso directo</button>
  <p id="msg" role="status" style="margin:8px 0"></p>
+ 
 </dialog>
 
 <dialog id="addDlg" aria-labelledby="addTitle">
@@ -233,36 +234,39 @@ dialog,#pal,#addDlg{background:#110f0f}
 </dialog>
 
 <script>
-const { ScramjetController } = $scramjetLoadController();
-const scramjet = new ScramjetController({
-  files: {
-    wasm: "/scram/scramjet.wasm.wasm",
-    all: "/scram/scramjet.all.js",
-    sync: "/scram/scramjet.sync.js",
-  },
-});
-scramjet.init();
+// Si los scripts del servidor no cargan, la interfaz sigue funcionando sin proxy
+let scramjet = null, scramjetReady, connection = null;
+try {
+  const { ScramjetController } = $scramjetLoadController();
+  connection = new BareMux.BareMuxConnection("/baremux/worker.js");
+  scramjet = new ScramjetController({
+    files: {
+      wasm: "/scram/scramjet.wasm.wasm",
+      all: "/scram/scramjet.all.js",
+      sync: "/scram/scramjet.sync.js",
+    },
+  });
+  scramjetReady = Promise.resolve(scramjet.init());
+} catch (err) {
+  scramjet = null;
+  console.warn("Scramjet no está disponible:", err);
+}
+// register-sw.js y search.js usan defer: hay que esperar a que carguen
+const domReady = new Promise(ok => addEventListener("DOMContentLoaded", ok, { once: true }));
 
-const connection = new BareMux.BareMuxConnection("/baremux/worker.js");
 let proxyReady = null;
 
-async function ensureProxy() {
+function ensureProxy() {
   if (proxyReady) return proxyReady;
   proxyReady = (async () => {
-    if (typeof registerSW === "function") {
-      await registerSW();
-    }
-    const wispUrl =
-      (location.protocol === "https:" ? "wss" : "ws") +
-      "://" +
-      location.host +
-      "/wisp/";
+    await domReady;
+    await scramjetReady;
+    if (typeof registerSW === "function") await registerSW();
+    const wispUrl = (location.protocol === "https:" ? "wss" : "ws") + "://" + location.host + "/wisp/";
     if ((await connection.getTransport()) !== "/libcurl/index.mjs") {
-      await connection.setTransport("/libcurl/index.mjs", [
-        { websocket: wispUrl },
-      ]);
+      await connection.setTransport("/libcurl/index.mjs", [{ websocket: wispUrl }]);
     }
-  })();
+  })().catch(err => { proxyReady = null; throw err; });
   return proxyReady;
 }
 
@@ -290,9 +294,7 @@ let pending = null;
 
 function fix(text){
   text = text.trim();
-  if (typeof search === "function") {
-    return search(text, "https://www.google.com/search?q=%s");
-  }
+  if (typeof search === "function") return search(text, "https://www.google.com/search?q=%s");
   if(/^https?:\/\//i.test(text)) return text;
   if(/^[^\s]+\.[a-z]{2,}(\/\S*)?$/i.test(text)) return "https://"+text;
   return "https://www.google.com/search?q="+encodeURIComponent(text);
@@ -317,8 +319,7 @@ function btn(cls, kids, fn, label){
 }
 const text = t => { const s=document.createElement("span"); s.textContent=t; return s };
 
-async function open(url, name){
-  try { await ensureProxy(); } catch (err) { console.error("Proxy init error:", err); }
+function open(url, name){
   const s = space();
   s.tabs.push({id:Date.now(), url, name:name||host(url)});
   s.on = s.tabs.length-1;
@@ -327,14 +328,5 @@ async function open(url, name){
   render();
 }
 function makeFrame(url){
-  if(scramjet){ const f=scramjet.createFrame(); f.go(url); return {el:f.frame, ctl:f} }
-  const el=document.createElement("iframe"); el.src=url; return {el};
-}
-let target=0, editing=null;
-function press(el, fn){
-  let timer, held=false;
-  const stop=()=>clearTimeout(timer);
-  el.onpointerdown=()=>{ held=false; timer=setTimeout(()=>{held=true;fn()},500) };
-  el.onpointerup=el.onpointerleave=el.onpointercancel=stop;
-  el.oncontextmenu=e=>{ e.preventDefault(); stop(); fn() };
-  el.addE
+  if(!scramjet){ const el=document.createElement("iframe"); el.src=url; return {el} }
+  const f=scramjet.createFrame(
